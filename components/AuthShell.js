@@ -18,11 +18,14 @@ export default function AuthShell({ heading, children }) {
         <NightScene stars={SAMPLE} edges={EDGES} label="A pink moon over a cottage with a lit window." />
         <Link className="logo auth-logo" href="/"><Bow width={40} />BookVerse</Link>
       </section>
-      <section className="auth-main">
+      <section className="auth-main" id="main" tabIndex={-1}>
         <div className="auth-form">
           <h1 className="auth-heading">{heading}</h1>
           <p className="muted" style={{ marginBottom: 20 }}>Every book you love is waiting exactly where you left it.</p>
           {children}
+          <p className="muted" style={{ marginTop: 18, fontSize: 13, lineHeight: 1.6 }}>
+            What you keep here is private to you. <Link href="/privacy">How it is handled</Link>.
+          </p>
         </div>
       </section>
     </div>

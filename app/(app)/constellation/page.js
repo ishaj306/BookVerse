@@ -1,413 +1,299 @@
 'use client';
 
 import Link from 'next/link';
-import { forceCenter, forceCollide, forceLink, forceManyBody, forceSimulation, forceX, forceY } from 'd3-force';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import BookPicker from '@/components/BookPicker';
 import Cover from '@/components/Cover';
+import NextForSky from '@/components/NextForSky';
+import SkyCanvas from '@/components/SkyCanvas';
 import { PearlRating } from '@/components/ornaments';
 import { ErrorNote } from '@/components/States';
-import { STATUS_LABELS, api, titleCase, useApi } from '@/lib/client-api';
+import { STATUS_LABELS, api, invalidate, titleCase, useApi } from '@/lib/client-api';
+import { allThreads, deriveEdges, searchSky, themeLabels } from '@/lib/sky';
+import { useSkyLayout } from '@/lib/use-sky-layout';
 
-const radiusOf = (n) => 13 + (n.rating ? n.rating * 3.2 : 5) + Math.min(n.tags.length, 4);
-const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
-const hashOf = (text) => [...String(text)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
-const pairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
-const RANK = { manual: 3, shared_tag: 2, shared_genre: 1 };
+const THREAD_NAMES = { manual: 'your link', shared_tag: 'shared tag', shared_genre: 'genre' };
 
-/** Lay the graph out once with d3-force, run to rest. The world grows with the library. */
-function layout(nodes, edges, portrait) {
-  const size = Math.max(1100, Math.sqrt(nodes.length) * 320);
-  const W = portrait ? size * 0.72 : size;
-  const H = portrait ? size : size * 0.72;
-  const ns = nodes.map((n) => ({ ...n }));
-  const es = edges.map((e) => ({ ...e }));
-  const sim = forceSimulation(ns)
-    .force('link', forceLink(es).id((d) => d.id).distance((d) => 210 / (1 + Math.min(d.weight, 3) * 0.3)).strength(0.28))
-    .force('charge', forceManyBody().strength(-900))
-    .force('center', forceCenter(W / 2, H / 2))
-    .force('x', forceX(W / 2).strength(portrait ? 0.1 : 0.05))
-    .force('y', forceY(H / 2).strength(portrait ? 0.035 : 0.07))
-    .force('collide', forceCollide((d) => radiusOf(d) + 42))
-    .stop();
-  sim.tick(400);
+/**
+ * Find a book or a theme in the sky by typing: the reader does not have to hunt for it
+ * among a thousand stars. It is a combobox, so it works with the keyboard and a screen reader.
+ */
+function SkySearch({ nodes, onBook, onTag, inputRef }) {
+  const [text, setText] = useState('');
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(0);
+  const listId = useId();
 
-  const pos = {};
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const n of ns) {
-    const p = { x: clamp(n.x, 60, W - 60), y: clamp(n.y, 60, H - 70) };
-    pos[n.id] = p;
-    const r = radiusOf(n);
-    minX = Math.min(minX, p.x - r - 50);
-    maxX = Math.max(maxX, p.x + r + 50);
-    minY = Math.min(minY, p.y - r - 30);
-    maxY = Math.max(maxY, p.y + r + 55);
+  const options = useMemo(() => {
+    const found = searchSky(nodes, text);
+    return [
+      ...found.books.map((b) => ({ kind: 'book', key: b.id, label: b.title, hint: b.author || '' })),
+      ...found.tags.map((t) => ({ kind: 'tag', key: `tag:${t.tag}`, tag: t.tag, label: `Light up “${t.tag}”`, hint: `${t.count} ${t.count === 1 ? 'book' : 'books'}` })),
+    ];
+  }, [nodes, text]);
+
+  function choose(option) {
+    if (!option) return;
+    if (option.kind === 'book') onBook(option.key);
+    else onTag(option.tag);
+    setText('');
+    setOpen(false);
   }
-  return { pos, W, H, bounds: { minX, minY, maxX, maxY } };
-}
 
-/** Camera that frames the books themselves, leaving room for the controls. */
-function fitCamera(stage, world) {
-  if (!stage.w || !world) return { x: 0, y: 0, k: 1 };
-  const { minX, minY, maxX, maxY } = world.bounds;
-  const bw = maxX - minX;
-  const bh = maxY - minY;
-  // Leave room for the title and filters above, and for the controls (and the tab bar on phones) below.
-  const phone = stage.w <= 860;
-  const top = phone ? 150 : 130;
-  const bottom = phone ? 175 : 90;
-  const free = stage.h - top - bottom;
-  const k = clamp(Math.min((stage.w - 48) / bw, free / bh), 0.3, 1.5);
-  return { k, x: (stage.w - bw * k) / 2 - minX * k, y: top + (free - bh * k) / 2 - minY * k };
-}
+  function onKeyDown(event) {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      setOpen(true);
+      setActive((i) => (i + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % Math.max(options.length, 1));
+    } else if (event.key === 'Enter' && open && options[active]) {
+      event.preventDefault();
+      choose(options[active]);
+    } else if (event.key === 'Escape') {
+      event.stopPropagation();
+      if (open || text) {
+        setOpen(false);
+        setText('');
+      } else {
+        event.currentTarget.blur();
+      }
+    }
+  }
 
-/** Zoom while keeping the point under the cursor still. */
-function zoomAt(cam, px, py, factor) {
-  const k = clamp(cam.k * factor, 0.3, 4.5);
-  const r = k / cam.k;
-  return { k, x: px - (px - cam.x) * r, y: py - (py - cam.y) * r };
+  return (
+    <div className="sky-search">
+      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="M20 20l-4-4" /></svg>
+      <input
+        ref={inputRef}
+        role="combobox"
+        aria-expanded={open && options.length > 0}
+        aria-controls={listId}
+        aria-autocomplete="list"
+        aria-activedescendant={open && options[active] ? `${listId}-${active}` : undefined}
+        aria-label="Find a book or a theme in your sky"
+        placeholder="Find a book or theme"
+        autoComplete="off"
+        value={text}
+        onChange={(e) => { setText(e.target.value); setActive(0); setOpen(true); }}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
+        onKeyDown={onKeyDown}
+      />
+      {open && text.trim() && (
+        <ul className="sky-results" role="listbox" id={listId}>
+          {options.length === 0 && <li className="sky-result-empty">Nothing in your sky matches.</li>}
+          {options.map((option, i) => (
+            // onMouseDown, not onClick: the input loses focus (and closes the list) before a click lands.
+            <li
+              key={option.key}
+              id={`${listId}-${i}`}
+              role="option"
+              aria-selected={i === active}
+              className={`sky-result ${i === active ? 'sky-result-on' : ''}`}
+              onMouseDown={(e) => { e.preventDefault(); choose(option); }}
+              onMouseEnter={() => setActive(i)}
+            >
+              <span className="sky-result-label">{option.label}</span>
+              {option.hint && <span className="sky-result-hint">{option.hint}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 export default function Constellation() {
-  const everything = useApi('/api/constellation');
+  const graph = useApi('/api/constellation');
   const [year, setYear] = useState(null);
-  const filtered = useApi(year ? `/api/constellation?year=${year}` : null);
-  const graph = year ? filtered.data : everything.data;
-
   const [selectedId, setSelectedId] = useState(null);
-  const [hoverId, setHoverId] = useState(null);
   const [tagFilter, setTagFilter] = useState(null);
   const [moved, setMoved] = useState({});
-  const [override, setOverride] = useState(null);
-  const [stage, setStage] = useState({ w: 0, h: 0 });
   const [linkTo, setLinkTo] = useState('');
   const [message, setMessage] = useState(null);
-  const stageRef = useRef(null);
-  const gesture = useRef(null);
-  const pointers = useRef(new Map());
-  const flight = useRef(0);
-  const flying = useRef(false);
+  const [nextOpen, setNextOpen] = useState(false);
+  const control = useRef(null);
+  const searchInput = useRef(null);
 
-  const nodes = useMemo(() => graph?.nodes || [], [graph]);
-  const edges = useMemo(() => graph?.edges || [], [graph]);
-  const portrait = stage.h > stage.w * 1.05;
-  const world = useMemo(() => (nodes.length ? layout(nodes, edges, portrait) : null), [nodes, edges, portrait]);
-  const fit = useMemo(() => fitCamera(stage, world), [stage, world]);
-  const cam = override || fit;
-  const at = (id) => moved[id] || world?.pos[id] || { x: 0, y: 0 };
+  const allNodes = useMemo(() => graph.data?.nodes || [], [graph.data]);
+  const ribbons = useMemo(() => graph.data?.manual || [], [graph.data]);
+  const saved = graph.data?.layout ?? null;
+
+  // The threads between books are worked out here from their tags, never stored.
+  const everyThread = useMemo(() => allThreads(ribbons, deriveEdges(allNodes)), [ribbons, allNodes]);
+
+  // Where the stars go: always for the whole library, so a year filter does not move anything.
+  const layout = useSkyLayout(allNodes.length ? { nodes: allNodes, edges: everyThread, saved } : null);
+  const positions = useMemo(() => (layout.positions ? { ...layout.positions, ...moved } : null), [layout.positions, moved]);
+
+  // What is on show: all of it, or the books finished in one year.
+  const nodes = useMemo(() => (year ? allNodes.filter((n) => n.finishedAt?.startsWith(year)) : allNodes), [allNodes, year]);
+  const threads = useMemo(() => {
+    if (!year) return everyThread;
+    const shown = new Set(nodes.map((n) => n.id));
+    return allThreads(ribbons.filter((r) => shown.has(r.source) && shown.has(r.target)), deriveEdges(nodes));
+  }, [year, everyThread, ribbons, nodes]);
 
   const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
-
-  // One thread per pair of books, keeping the strongest kind.
-  const threads = useMemo(() => {
-    const pairs = new Map();
-    for (const e of edges) {
-      if (!byId.has(e.source) || !byId.has(e.target)) continue;
-      const key = pairKey(e.source, e.target);
-      const prev = pairs.get(key);
-      if (!prev || RANK[e.type] > RANK[prev.type]) pairs.set(key, { key, a: e.source, b: e.target, type: e.type, weight: e.weight });
-    }
-    return [...pairs.values()];
-  }, [edges, byId]);
-
-  const adjacency = useMemo(() => {
+  const neighbours = useMemo(() => {
     const m = new Map(nodes.map((n) => [n.id, new Set()]));
     for (const t of threads) {
-      m.get(t.a)?.add(t.b);
-      m.get(t.b)?.add(t.a);
+      m.get(t.source)?.add(t.target);
+      m.get(t.target)?.add(t.source);
     }
     return m;
   }, [nodes, threads]);
 
-  // Themes: the tags shared by several books, named like constellations.
-  const themes = useMemo(() => {
-    if (!world) return [];
-    const groups = new Map();
-    for (const n of nodes) for (const t of n.tags) groups.set(t, [...(groups.get(t) || []), n.id]);
-    return [...groups]
-      .filter(([, ids]) => ids.length >= 2)
-      .sort((a, b) => b[1].length - a[1].length)
-      .slice(0, 5)
-      .map(([tag, ids]) => {
-        const pts = ids.map((id) => world.pos[id]);
-        return { tag, x: pts.reduce((s, p) => s + p.x, 0) / pts.length, y: pts.reduce((s, p) => s + p.y, 0) / pts.length };
-      });
-  }, [nodes, world]);
+  const themes = useMemo(() => (positions ? themeLabels(nodes, positions) : []), [nodes, positions]);
+  const litIds = useMemo(() => (tagFilter ? new Set(nodes.filter((n) => n.tags.includes(tagFilter)).map((n) => n.id)) : null), [nodes, tagFilter]);
+  const years = useMemo(() => [...new Set(allNodes.filter((n) => n.finishedAt).map((n) => n.finishedAt.slice(0, 4)))].sort().reverse(), [allNodes]);
 
-  // The best-connected books keep their names even when zoomed far out.
-  const hubs = useMemo(
-    () => new Set([...nodes].sort((a, b) => (adjacency.get(b.id)?.size || 0) - (adjacency.get(a.id)?.size || 0)).slice(0, 5).map((n) => n.id)),
-    [nodes, adjacency]
+  const selected = byId.get(selectedId) ?? null;
+  const connections = selected
+    ? threads
+        .filter((t) => t.source === selected.id || t.target === selected.id)
+        .map((t) => ({ node: byId.get(t.source === selected.id ? t.target : t.source), type: t.type }))
+        .filter((c) => c.node)
+        .sort((a, b) => (a.type === 'manual' ? -1 : 0) - (b.type === 'manual' ? -1 : 0))
+    : [];
+  // Books a thread could be drawn to, in the shape the book picker wants.
+  const linkable = useMemo(
+    () => (selected ? nodes.filter((n) => n.id !== selected.id && !neighbours.get(selected.id)?.has(n.id)).map((n) => ({ id: n.id, title: n.title, author: n.author, cover_url: n.coverUrl })) : []),
+    [nodes, selected, neighbours]
   );
 
-  const years = useMemo(() => {
-    const set = new Set();
-    for (const n of everything.data?.nodes || []) if (n.finishedAt) set.add(n.finishedAt.slice(0, 4));
-    return [...set].sort().reverse();
-  }, [everything.data]);
-
-  const selected = byId.get(selectedId);
-  const focusId = hoverId || selectedId;
-  const tagSet = useMemo(() => (tagFilter ? new Set(nodes.filter((n) => n.tags.includes(tagFilter)).map((n) => n.id)) : null), [nodes, tagFilter]);
-  const isLit = (id) => (tagSet ? tagSet.has(id) : focusId ? id === focusId || adjacency.get(focusId)?.has(id) : true);
-  const threadLit = (t) => (tagSet ? tagSet.has(t.a) && tagSet.has(t.b) : focusId ? t.a === focusId || t.b === focusId : true);
-  const dimmed = Boolean(tagSet || focusId);
-
-  const connections = selected
-    ? threads.filter((t) => t.a === selected.id || t.b === selected.id).map((t) => ({ node: byId.get(t.a === selected.id ? t.b : t.a), type: t.type, weight: t.weight })).filter((c) => c.node)
-    : [];
-  const linkable = selected ? nodes.filter((n) => n.id !== selected.id && !adjacency.get(selected.id)?.has(n.id)) : [];
-
-  // Measure the stage.
+  // Remember where the stars are: after a layout that placed new books, and after a star is dragged.
+  const canSave = useRef(true);
+  const lastSaved = useRef('');
   useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return undefined;
-    const observer = new ResizeObserver(([entry]) => setStage({ w: Math.round(entry.contentRect.width), h: Math.round(entry.contentRect.height) }));
-    observer.observe(el);
-    return () => observer.disconnect();
+    if (!positions || layout.status !== 'done' || !canSave.current) return undefined;
+    const known = new Set(Object.keys(saved || {}));
+    const needsSaving = allNodes.some((n) => !known.has(n.id)) || Object.keys(moved).length > 0;
+    if (!needsSaving) return undefined;
+    const body = Object.fromEntries(allNodes.filter((n) => positions[n.id]).map((n) => [n.id, positions[n.id]]));
+    const signature = JSON.stringify(body);
+    if (signature === lastSaved.current) return undefined;
+    const timer = setTimeout(() => {
+      lastSaved.current = signature;
+      api('/api/constellation/layout', { method: 'PUT', body: { positions: body } }).then(() => {
+        // What is saved is now what the server would send, so the page does not save it again.
+        graph.mutate((current) => (current ? { ...current, layout: body } : current), { revalidate: false });
+      }).catch((e) => {
+        // The database has no room for it yet (migration 006), or the request failed: the sky still works, it is just laid out again next time.
+        if (e.status === 503) canSave.current = false;
+        lastSaved.current = '';
+      });
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [positions, layout.status, saved, allNodes, moved, graph]);
+
+  // Development only (removed from production builds): what the layout is doing, for checking saved places.
+  useEffect(() => {
+    if (process.env.NODE_ENV !== 'production') {
+      window.__skyLayout = { status: layout.status, placed: layout.placed.length, saved: Object.keys(saved || {}).length, books: allNodes.length };
+    }
+  });
+
+  const selectNode = useCallback((id) => {
+    setSelectedId(id);
+    if (id) {
+      setNextOpen(false);
+      control.current?.flyTo(id);
+    }
   }, []);
 
-  // Wheel zoom needs a non-passive listener so the page does not scroll.
-  useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return undefined;
-    const onWheel = (e) => {
-      e.preventDefault();
-      cancelAnimationFrame(flight.current);
-      flying.current = false;
-      const r = el.getBoundingClientRect();
-      const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0016));
-      setOverride((prev) => zoomAt(prev || fit, e.clientX - r.left, e.clientY - r.top, factor));
-    };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
-  }, [fit]);
-
-  useEffect(() => () => cancelAnimationFrame(flight.current), []);
-
-  function animateTo(target, done) {
-    cancelAnimationFrame(flight.current);
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      flying.current = false;
-      setOverride(target);
-      done?.();
-      return;
-    }
-    flying.current = true;
-    const from = cam;
-    let start = null;
-    const step = (now) => {
-      if (start === null) start = now;
-      const t = Math.min(1, (now - start) / 650);
-      const e = 1 - (1 - t) ** 3;
-      setOverride({ k: from.k + (target.k - from.k) * e, x: from.x + (target.x - from.x) * e, y: from.y + (target.y - from.y) * e });
-      if (t < 1) {
-        flight.current = requestAnimationFrame(step);
-      } else {
-        flying.current = false;
-        done?.();
-      }
-    };
-    flight.current = requestAnimationFrame(step);
-  }
-
-  function flyTo(id) {
-    const p = at(id);
-    if (!stage.w) return;
-    const k = Math.max(cam.k, Math.min(1.6, fit.k * 2));
-    const wide = stage.w > 860;
-    animateTo({ k, x: stage.w / 2 + (wide ? -190 : 0) - p.x * k, y: stage.h / 2 + (wide ? 0 : -stage.h * 0.16) - p.y * k });
-  }
-
-  function selectNode(id) {
-    setSelectedId(id);
-    flyTo(id);
-  }
+  // Light up a theme (or put the lights out), and bring its books into view.
+  const chooseTag = useCallback((tag) => {
+    const next = tag === tagFilter ? null : tag;
+    setTagFilter(next);
+    control.current?.fit(true, next ? new Set(nodes.filter((n) => n.tags.includes(next)).map((n) => n.id)) : null);
+  }, [tagFilter, nodes]);
 
   function chooseYear(next) {
     setYear(next);
-    setOverride(null);
-    setMoved({});
     setSelectedId(null);
     setTagFilter(null);
+    // The new stars fit themselves into view (see SkyCanvas).
   }
 
-  function onPointerDown(event) {
-    if (event.pointerType === 'mouse' && event.button !== 0) return;
-    stageRef.current.setPointerCapture?.(event.pointerId);
-    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    cancelAnimationFrame(flight.current);
-    flying.current = false;
-    if (pointers.current.size === 2) {
-      const [a, b] = [...pointers.current.values()];
-      gesture.current = { type: 'pinch', d0: Math.hypot(a.x - b.x, a.y - b.y) || 1, cam0: cam };
-      return;
+  const describe = useCallback((id) => {
+    const n = byId.get(id);
+    if (!n) return '';
+    const count = neighbours.get(id)?.size || 0;
+    const tags = n.tags.length ? `Tags: ${n.tags.slice(0, 6).join(', ')}.` : 'No tags yet.';
+    return `${n.title}${n.author ? ` by ${n.author}` : ''}. ${count === 0 ? 'No threads yet.' : `${count} ${count === 1 ? 'thread' : 'threads'}.`} ${tags} Press Enter for details.`;
+  }, [byId, neighbours]);
+
+  // "/" jumps to the search box from anywhere on the page.
+  useEffect(() => {
+    function onKey(event) {
+      const el = event.target;
+      const typing = el instanceof HTMLElement && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+      if (event.key === '/' && !typing && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault();
+        searchInput.current?.focus();
+      }
     }
-    const nodeEl = event.target.closest?.('[data-node]');
-    gesture.current = nodeEl
-      ? { type: 'node', id: nodeEl.getAttribute('data-node'), sx: event.clientX, sy: event.clientY, moved: false }
-      : { type: 'pan', sx: event.clientX, sy: event.clientY, cam0: cam, moved: false };
-  }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
-  function onPointerMove(event) {
-    if (!pointers.current.has(event.pointerId)) return;
-    pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    const g = gesture.current;
-    if (!g) return;
-    const rect = stageRef.current.getBoundingClientRect();
-
-    if (g.type === 'pinch' && pointers.current.size >= 2) {
-      const [a, b] = [...pointers.current.values()];
-      const d = Math.hypot(a.x - b.x, a.y - b.y);
-      setOverride(zoomAt(g.cam0, (a.x + b.x) / 2 - rect.left, (a.y + b.y) / 2 - rect.top, d / g.d0));
-      return;
-    }
-    const dx = event.clientX - g.sx;
-    const dy = event.clientY - g.sy;
-    if (!g.moved && Math.hypot(dx, dy) > 5) g.moved = true;
-    if (!g.moved) return;
-    if (g.type === 'pan') setOverride({ ...g.cam0, x: g.cam0.x + dx, y: g.cam0.y + dy });
-    if (g.type === 'node') setMoved((m) => ({ ...m, [g.id]: { x: (event.clientX - rect.left - cam.x) / cam.k, y: (event.clientY - rect.top - cam.y) / cam.k } }));
-  }
-
-  function onPointerUp(event) {
-    const g = gesture.current;
-    pointers.current.delete(event.pointerId);
-    if (g?.type === 'node' && !g.moved) selectNode(g.id);
-    else if (g?.type === 'pan' && !g.moved) setSelectedId(null);
-
-    if (pointers.current.size === 0) gesture.current = null;
-    else if (g?.type === 'pinch') {
-      const [p] = [...pointers.current.values()];
-      gesture.current = { type: 'pan', sx: p.x, sy: p.y, cam0: cam, moved: true };
-    }
-  }
-
-  const zoomBy = (factor) => setOverride((prev) => zoomAt(prev || fit, stage.w / 2, stage.h / 2, factor));
-  const resetView = () => animateTo(fit, () => setOverride(null));
-
-  async function mutate(action) {
+  async function drawThread() {
     setMessage(null);
     try {
-      await action();
-      everything.reload();
-      filtered.reload();
+      await api('/api/connections', { method: 'POST', body: { from_book_id: selected.id, to_book_id: linkTo } });
+      setLinkTo('');
+      invalidate('/api/constellation', '/api/folio/', '/api/home');
     } catch (e) {
       setMessage(e.message);
     }
   }
 
-  const drawThread = () =>
-    mutate(async () => {
-      await api('/api/connections', { method: 'POST', body: { from_book_id: selected.id, to_book_id: linkTo } });
-      setLinkTo('');
-    });
-  const rebuild = () => mutate(() => api('/api/constellation/recompute', { method: 'POST' }));
-
-  const showCovers = cam.k > 1.7;
+  const loading = graph.loading;
+  const failed = Boolean(graph.error) && !graph.data;
+  const settling = layout.status === 'running' && nodes.length > 0;
 
   return (
     <div className="sky-page">
-      <div className="sky-stars sky-stars-a" aria-hidden="true" style={{ transform: `translate(${cam.x * 0.03}px, ${cam.y * 0.03}px)` }} />
-      <div className="sky-stars sky-stars-b" aria-hidden="true" style={{ transform: `translate(${cam.x * 0.07}px, ${cam.y * 0.07}px)` }} />
-      <div className="sky-moon" aria-hidden="true" style={{ transform: `translate(${cam.x * 0.02}px, ${cam.y * 0.02}px)` }} />
-
-      <div
-        ref={stageRef}
-        className="sky-stage"
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
-      >
-        {world && (
-          <svg role="group" aria-label="Your books as stars, joined by threads" width="100%" height="100%">
-            <defs>
-              <radialGradient id="pearl-fill" cx="34%" cy="28%" r="80%">
-                <stop offset="0" stopColor="#fff" /><stop offset=".3" stopColor="#F8EFEA" /><stop offset=".75" stopColor="#E2D0CA" /><stop offset="1" stopColor="#C6AFA9" />
-              </radialGradient>
-              <radialGradient id="pearl-rose-fill" cx="34%" cy="28%" r="80%">
-                <stop offset="0" stopColor="#fff" /><stop offset=".25" stopColor="#FFEAF1" /><stop offset=".6" stopColor="#F6BBD0" /><stop offset="1" stopColor="#D9789B" />
-              </radialGradient>
-            </defs>
-            <g transform={`translate(${cam.x} ${cam.y}) scale(${cam.k})`}>
-              {themes.map((t) => (
-                <text key={t.tag} className="sky-theme" x={t.x} y={t.y} textAnchor="middle" style={{ opacity: dimmed ? 0.05 : undefined }}>{t.tag}</text>
-              ))}
-
-              {threads.map((t) => {
-                const a = at(t.a);
-                const b = at(t.b);
-                const lit = threadLit(t);
-                const manual = t.type === 'manual';
-                return (
-                  <line key={t.key} className="draw" pathLength="1" x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke={lit && dimmed ? '#fff' : '#F5C2D2'}
-                    strokeOpacity={!lit ? 0.07 : dimmed ? 0.95 : manual ? 0.85 : t.type === 'shared_genre' ? 0.22 : 0.5}
-                    strokeWidth={(manual ? 2.6 : 1 + Math.min(t.weight, 3) * 0.7) / Math.max(cam.k, 0.7)} strokeLinecap="round" />
-                );
-              })}
-
-              {nodes.map((n) => {
-                const p = at(n.id);
-                const r = radiusOf(n);
-                const lit = isLit(n.id);
-                const sel = selectedId === n.id;
-                const hot = sel || hoverId === n.id;
-                const d = hashOf(n.id) % 5;
-                const showLabel = hot || (focusId && adjacency.get(focusId)?.has(n.id)) || (lit && (nodes.length <= 8 || cam.k >= 0.8 || hubs.has(n.id)));
-                return (
-                  <g key={n.id} transform={`translate(${p.x} ${p.y})`} data-node={n.id} className={`snode ${lit ? '' : 'dim'}`} tabIndex={0} role="button"
-                    aria-label={`${n.title}, ${n.tags.length} tags`} aria-pressed={sel}
-                    onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), selectNode(n.id))}
-                    onPointerEnter={(e) => e.pointerType === 'mouse' && !flying.current && setHoverId(n.id)} onPointerLeave={() => setHoverId(null)}
-                    onFocus={() => setHoverId(n.id)} onBlur={() => setHoverId(null)}>
-                    <g className="drift" style={{ animationDuration: `${7 + d * 1.4}s`, animationDelay: `${-d * 1.7}s` }}>
-                      <circle r={r * 2.1} fill="#F7A8C0" opacity={hot ? 0.3 : 0.08} className="snode-halo" />
-                      {sel && <circle r={r + 7} fill="none" stroke="#FFD3E1" strokeWidth={1.5} className="snode-ring" />}
-                      <circle r={r} fill={`url(#${hot ? 'pearl-rose-fill' : 'pearl-fill'})`} />
-                      {showCovers && n.coverUrl && (
-                        <>
-                          <clipPath id={`clip-${n.id}`}><circle r={r - 1.5} /></clipPath>
-                          <image href={n.coverUrl} x={-r} y={-r} width={r * 2} height={r * 2} preserveAspectRatio="xMidYMid slice" clipPath={`url(#clip-${n.id})`} />
-                        </>
-                      )}
-                      {showLabel && (
-                        <text y={r + 20 / cam.k} textAnchor="middle" fontSize={15 / cam.k} className="snode-label">
-                          {n.title.length > 24 ? `${n.title.slice(0, 23)}…` : n.title}
-                        </text>
-                      )}
-                    </g>
-                  </g>
-                );
-              })}
-            </g>
-          </svg>
-        )}
-      </div>
-
-      <ul className="sr-only" aria-label="Books in your constellation">
-        {nodes.map((n) => (
-          <li key={n.id}>{n.title}{adjacency.get(n.id)?.size ? `, connected to ${[...adjacency.get(n.id)].map((id) => byId.get(id)?.title).join(', ')}` : ', not connected yet'}</li>
-        ))}
-      </ul>
+      {positions && nodes.length > 0 && (
+        <SkyCanvas
+          nodes={nodes}
+          threads={threads}
+          positions={positions}
+          selectedId={selectedId}
+          litIds={litIds}
+          themes={themes}
+          onSelect={selectNode}
+          onMoved={(id, x, y) => setMoved((m) => ({ ...m, [id]: [x, y] }))}
+          describe={describe}
+          settling={settling}
+          fitKey={year ?? 'all'}
+          controlRef={control}
+        />
+      )}
 
       {/* heads-up display */}
       <div className="sky-hud sky-hud-top">
         <div className="sky-title">
           <span className="eyebrow">Your reading life</span>
           <h1>The Constellation</h1>
+          {nodes.length > 0 && (
+            <SkySearch
+              nodes={nodes}
+              inputRef={searchInput}
+              onBook={(id) => { setTagFilter(null); selectNode(id); }}
+              onTag={(tag) => { setSelectedId(null); if (tag !== tagFilter) chooseTag(tag); }}
+            />
+          )}
         </div>
         <div className="sky-filters">
           <div className="pillrow" role="group" aria-label="Filter by year">
             <button type="button" className={`chip chip-small ${!year ? 'chip-on' : ''}`} onClick={() => chooseYear(null)}>All time</button>
             {years.map((y) => <button key={y} type="button" className={`chip chip-small ${year === y ? 'chip-on' : ''}`} onClick={() => chooseYear(y)}>{y}</button>)}
           </div>
-          {(graph?.topTags || []).length > 0 && (
+          {(graph.data?.topTags || []).length > 0 && (
             <div className="pillrow" role="group" aria-label="Light up a theme">
-              {graph.topTags.slice(0, 8).map((t) => (
-                <button key={t.tag} type="button" className={`chip chip-small ${tagFilter === t.tag ? 'chip-on' : ''}`} aria-pressed={tagFilter === t.tag} onClick={() => setTagFilter(tagFilter === t.tag ? null : t.tag)}>
+              {graph.data.topTags.slice(0, 8).map((t) => (
+                <button key={t.tag} type="button" className={`chip chip-small ${tagFilter === t.tag ? 'chip-on' : ''}`} aria-pressed={tagFilter === t.tag} onClick={() => chooseTag(t.tag)}>
                   {titleCase(t.tag)} <span className="num" style={{ opacity: 0.7 }}>{t.count}</span>
                 </button>
               ))}
@@ -416,37 +302,62 @@ export default function Constellation() {
         </div>
       </div>
 
-      {(everything.error || filtered.error || message) && <div className="sky-note"><ErrorNote message={everything.error || filtered.error || message} /></div>}
+      {(message || (graph.error && graph.data)) && <div className="sky-note"><ErrorNote message={message || graph.error} /></div>}
 
-      {everything.loading && (
+      {(loading || (allNodes.length > 0 && !positions)) && (
         <div className="sky-center" role="status">
           <div className="pearls"><span className="pearl" /><span className="pearl pearl-rose" /><span className="pearl pearl-deep" /></div>
           <p>Gathering your stars…</p>
         </div>
       )}
 
-      {!everything.loading && nodes.length === 0 && (
+      {/* A failed load is not an empty sky: say so, and let the reader try again. */}
+      {failed && (
+        <div className="sky-center" role="alert">
+          <h2>The sky did not load</h2>
+          <p>{graph.error}</p>
+          <button type="button" className="btn btn-glow" onClick={graph.reload}>Try again</button>
+        </div>
+      )}
+
+      {!loading && !graph.error && allNodes.length === 0 && (
         <div className="sky-center">
-          <h2>{year ? `No books finished in ${year}` : 'The sky is empty'}</h2>
-          <p>Shelve a few books and tag your inscriptions. Books that share a tag are joined by a thread of light.</p>
+          <h2>The sky is empty</h2>
+          <p>Shelve a few books and tag them. Books that share a tag are joined by a thread of light.</p>
           <Link className="btn btn-glow" href="/discover">Find a book</Link>
         </div>
       )}
 
-      {nodes.length > 0 && (
+      {!loading && allNodes.length > 0 && year && nodes.length === 0 && (
+        <div className="sky-center">
+          <h2>No books finished in {year}</h2>
+          <p>Choose another year, or look at all of your time.</p>
+          <button type="button" className="btn btn-glow" onClick={() => chooseYear(null)}>All time</button>
+        </div>
+      )}
+
+      {nodes.length > 0 && positions && (
         <div className="sky-hud sky-hud-bottom">
           <div className="sky-legend">
             <span className="row"><i className="lg lg-solid" />Your ribbon</span>
             <span className="row"><i className="lg lg-dash" />Shared tag</span>
             <span className="row"><span className="pearl" style={{ width: 12, height: 12 }} />Bigger pearl, higher rating</span>
+            {settling && <span className="row" role="status">Settling your stars…</span>}
           </div>
           <div className="sky-controls">
-            <button type="button" className="sky-round" onClick={() => zoomBy(1 / 1.3)} aria-label="Zoom out">−</button>
-            <button type="button" className="sky-round" onClick={() => zoomBy(1.3)} aria-label="Zoom in">+</button>
-            <button type="button" className="sky-round sky-round-wide" onClick={resetView}>Fit</button>
-            <button type="button" className="sky-round sky-round-wide" onClick={rebuild}>Rebuild</button>
+            <button type="button" className="sky-round" onClick={() => control.current?.zoomBy(1 / 1.3)} aria-label="Zoom out">−</button>
+            <button type="button" className="sky-round" onClick={() => control.current?.zoomBy(1.3)} aria-label="Zoom in">+</button>
+            <button type="button" className="sky-round sky-round-wide" onClick={() => control.current?.fit(true)}>Fit</button>
+            <button type="button" className="sky-round sky-round-wide" aria-expanded={nextOpen} onClick={() => { setSelectedId(null); setNextOpen((open) => !open); }}>Next reads</button>
           </div>
         </div>
+      )}
+
+      {nextOpen && !selected && (
+        <aside className="sky-panel" aria-label="Next for your sky">
+          <button type="button" className="sky-close" onClick={() => setNextOpen(false)} aria-label="Close">×</button>
+          <NextForSky heading onTheme={chooseTag} />
+        </aside>
       )}
 
       {selected && (
@@ -462,7 +373,7 @@ export default function Constellation() {
             </div>
           </div>
           <div className="row wrap" style={{ gap: 6 }}>
-            {selected.tags.length ? selected.tags.map((t) => <button key={t} type="button" className="tag" onClick={() => setTagFilter(tagFilter === t ? null : t)}>{t}</button>) : <span className="muted" style={{ fontSize: 13 }}>No tags yet</span>}
+            {selected.tags.length ? selected.tags.map((t) => <button key={t} type="button" className="tag" onClick={() => chooseTag(t)}>{t}</button>) : <span className="muted" style={{ fontSize: 13 }}>No tags yet</span>}
           </div>
           <div className="stack" style={{ gap: 4 }}>
             <span className="eyebrow">Connected to</span>
@@ -471,7 +382,7 @@ export default function Constellation() {
               <button key={node.id} type="button" className="shelf-item" onClick={() => selectNode(node.id)}>
                 <span className={`pearl ${type === 'manual' ? 'pearl-deep' : 'pearl-rose'}`} />
                 {node.title}
-                <span className="count">{type === 'manual' ? 'your link' : type === 'shared_tag' ? 'shared tag' : 'genre'}</span>
+                <span className="count">{THREAD_NAMES[type]}</span>
               </button>
             ))}
           </div>
@@ -481,12 +392,11 @@ export default function Constellation() {
           {linkable.length > 0 && (
             <div className="field">
               <label htmlFor="thread">Draw a thread to</label>
-              <div className="row" style={{ gap: 8 }}>
-                <select id="thread" className="input input-small" value={linkTo} onChange={(e) => setLinkTo(e.target.value)}>
-                  <option value="">Choose a book…</option>
-                  {linkable.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
-                </select>
-                <button type="button" className="btn btn-soft btn-sm" disabled={!linkTo} onClick={drawThread}>Draw</button>
+              <div className="row" style={{ gap: 8, alignItems: 'flex-start' }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <BookPicker id="thread" books={linkable} value={linkTo} onChange={setLinkTo} placeholder="Search your books" />
+                </div>
+                <button type="button" className="btn btn-soft btn-sm" style={{ marginTop: 5 }} disabled={!linkTo} onClick={drawThread}>Draw</button>
               </div>
             </div>
           )}

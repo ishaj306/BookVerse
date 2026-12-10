@@ -20,8 +20,11 @@ function heightFor(book, width) {
  *
  * @param {object[]} books - { id, title, author, cover_url }
  * @param {(book) => string} [hrefFor]
+ * @param {boolean} [selecting] covers become buttons that pick books instead of opening them
+ * @param {Set<string>} [selected] ids of the books picked
+ * @param {(book) => void} [onToggle] called when a cover is picked or put back
  */
-export default function Bookcase({ books, hrefFor, coverWidth, glasses = true }) {
+export default function Bookcase({ books, hrefFor, coverWidth, glasses = true, selecting = false, selected, onToggle }) {
   const ref = useRef(null);
   const [width, setWidth] = useState(0);
 
@@ -50,10 +53,17 @@ export default function Bookcase({ books, hrefFor, coverWidth, glasses = true })
         <div className="shelf-row" key={r}>
           <div className="shelf-books" style={{ minHeight: rowHeight }}>
             {row.map((book, i) => {
-              const cover = <Cover book={book} width={cw} height={heightFor(book, cw)} interactive />;
+              // The first shelf is on screen straight away, so its covers load eagerly; the rest wait until they are near.
+              const cover = <Cover book={book} width={cw} height={heightFor(book, cw)} interactive={!selecting} priority={r === 0} />;
+              const picked = selecting && Boolean(selected?.has(book.id));
               return (
                 <div key={book.id} className="rise" style={{ animationDelay: `${Math.min(r * perRow + i, 28) * 35}ms` }}>
-                  {hrefFor ? (
+                  {selecting ? (
+                    <button type="button" className={`cover-link cover-pick tt ${picked ? 'cover-picked' : ''}`} data-title={book.title} aria-pressed={picked} aria-label={`Select ${book.title}`} onClick={() => onToggle?.(book)}>
+                      {cover}
+                      <span className="pick-mark" aria-hidden="true">{picked ? '✓' : ''}</span>
+                    </button>
+                  ) : hrefFor ? (
                     <Link className="cover-link tt" data-title={book.title} href={hrefFor(book)} aria-label={book.title}>
                       {cover}
                     </Link>

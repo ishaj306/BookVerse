@@ -1,23 +1,25 @@
+import { after } from 'next/server';
 import { getAuthenticatedClients, handleApiError } from '@/lib/auth';
-import { getConstellationGraph } from '@/lib/constellation';
-import { optionalInt } from '@/lib/validate';
+import { getConstellationGraph, purgeStoredThreads } from '@/lib/constellation';
 
 /**
- * GET /api/constellation?year=<year>
+ * GET /api/constellation
  *
- * The constellation graph for the authenticated user: { nodes, edges, topTags }.
- * Nodes carry startedAt/finishedAt so the client can draw a time axis.
- * `year` limits the graph to books finished that year.
+ * What the sky page needs: { nodes, manual, topTags, layout }.
+ *  - `nodes`: every book in the library, with its tags, genres, status and dates
+ *  - `manual`: the ribbons the reader drew between books
+ *  - `layout`: where each star was last placed ({ bookId: [x, y] }), or null
+ *
+ * Threads between books that share a tag or a genre are not sent or stored; the
+ * page works them out from the tags (`deriveEdges` in lib/sky.js).
  */
-export async function GET(request) {
+export async function GET() {
   try {
-    const { userId, supabase, serviceClient } = await getAuthenticatedClients();
-    const { searchParams } = new URL(request.url);
-    const year = optionalInt(searchParams.get('year'), 'year', { min: 1900, max: 2200 });
+    const { userId, supabase } = await getAuthenticatedClients();
+    const graph = await getConstellationGraph(supabase, userId);
 
-    const graph = await getConstellationGraph(userId, supabase, serviceClient, {
-      year: year || undefined,
-    });
+    // An older version stored a thread for every pair of books sharing a tag. They are not read any more; clear them away.
+    after(() => purgeStoredThreads(supabase, userId));
 
     return Response.json(graph);
   } catch (error) {

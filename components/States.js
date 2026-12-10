@@ -38,13 +38,28 @@ export function ErrorNote({ message }) {
   return <div className="notice notice-error" role="alert">{message}</div>;
 }
 
-export function Empty({ title, text, href, action }) {
+/**
+ * A failed load. Say so, and offer a retry, instead of drawing an empty page
+ * that looks like the reader has no books.
+ */
+export function Failed({ message, onRetry, title = 'That did not load' }) {
+  return (
+    <div className="failed" role="alert">
+      <p className="failed-title">{title}</p>
+      <p className="muted">{message || 'Check your connection and try again.'}</p>
+      {onRetry && <button type="button" className="btn btn-soft btn-sm" onClick={onRetry}>Try again</button>}
+    </div>
+  );
+}
+
+export function Empty({ title, text, href, action, children }) {
   return (
     <div className="empty">
       <Bow width={72} sway />
       <h2 className="h-sec">{title}</h2>
       {text && <p className="muted" style={{ maxWidth: 420, lineHeight: 1.6 }}>{text}</p>}
       {href && <Link className="btn btn-primary" href={href}>{action}</Link>}
+      {children}
     </div>
   );
 }

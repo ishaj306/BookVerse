@@ -1,6 +1,6 @@
 /** Decorative pieces: silk bows, ribbon rules, pearls, reading glasses. */
 
-/** Gradient definitions for the silk bow. Include once inside an <svg><defs>. */
+/** Gradient definitions for the silk bow. Mounted once, by <SvgSprite />. */
 export function BowDefs() {
   return (
     <>
@@ -47,10 +47,22 @@ export function BowPaths({ sway = false }) {
   );
 }
 
+/**
+ * The shared gradients, defined once per page. Each bow used to carry its own
+ * copy, which put dozens of duplicate ids in the document (invalid HTML, and
+ * browsers disagree about which copy wins). Render this once in the root layout.
+ */
+export function SvgSprite() {
+  return (
+    <svg aria-hidden="true" focusable="false" width="0" height="0" style={{ position: 'absolute' }}>
+      <defs><BowDefs /></defs>
+    </svg>
+  );
+}
+
 export function Bow({ width = 56, className = '', sway = false }) {
   return (
     <svg className={className} aria-hidden="true" width={width} height={Math.round(width * 0.8125)} viewBox="0 0 64 52">
-      <defs><BowDefs /></defs>
       <BowPaths sway={sway} />
     </svg>
   );

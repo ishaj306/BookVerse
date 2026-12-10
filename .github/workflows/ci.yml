@@ -9,6 +9,16 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Placeholder values: the build only needs keys in the right shape, and
+# no network call to Clerk or Supabase is made while building.
+env:
+  NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: pk_test_Y2xlcmsuZXhhbXBsZS5jb20k
+  CLERK_SECRET_KEY: sk_test_placeholder
+  NEXT_PUBLIC_SUPABASE_URL: https://placeholder.supabase.co
+  NEXT_PUBLIC_SUPABASE_ANON_KEY: placeholder
+  SUPABASE_SERVICE_ROLE_KEY: placeholder
+  GOOGLE_BOOKS_API_KEY: placeholder
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -23,16 +33,34 @@ jobs:
 
       - run: npm ci
       - run: npm run lint
+      - run: npm run typecheck
       - run: npm test
-
-      # Placeholder values: the build only needs keys in the right shape, and
-      # no network call to Clerk or Supabase is made while building.
       - name: Build
         run: npm run build
-        env:
-          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: pk_test_Y2xlcmsuZXhhbXBsZS5jb20k
-          CLERK_SECRET_KEY: sk_test_placeholder
-          NEXT_PUBLIC_SUPABASE_URL: https://placeholder.supabase.co
-          NEXT_PUBLIC_SUPABASE_ANON_KEY: placeholder
-          SUPABASE_SERVICE_ROLE_KEY: placeholder
-          GOOGLE_BOOKS_API_KEY: placeholder
+
+  # The public pages (landing, privacy) are the only ones testable without a
+  # login, so they are what gets measured: accessibility and SEO must stay
+  # near-perfect, and a performance dip is flagged without failing the run.
+  lighthouse:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Lighthouse on the public pages
+        run: npx --yes @lhci/cli@0.15.1 autorun
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lighthouse-reports
+          path: .lighthouseci
+          if-no-files-found: ignore

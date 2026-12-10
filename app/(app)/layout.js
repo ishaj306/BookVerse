@@ -1,14 +1,18 @@
+import AppProviders from '@/components/AppProviders';
+import ClerkShell from '@/components/ClerkShell';
+import Colophon from '@/components/Colophon';
 import Nav from '@/components/Nav';
 
 export default function AppLayout({ children }) {
   return (
-    <div className="app-shell">
-      <Nav />
-      <main style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>{children}</main>
-      <footer className="footer">
-        <span className="serif" style={{ fontSize: 22, fontWeight: 700, color: 'var(--rose-deep)' }}>BookVerse</span>
-        <span>© MMXXVI · Kept with care</span>
-      </footer>
-    </div>
+    <ClerkShell>
+      <AppProviders>
+        <div className="app-shell">
+          <Nav />
+          <main id="main" tabIndex={-1} style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>{children}</main>
+          <Colophon />
+        </div>
+      </AppProviders>
+    </ClerkShell>
   );
 }

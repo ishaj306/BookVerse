@@ -1,4 +1,5 @@
-const SHADES = ['#FDEEF2', '#FADDE6', '#F2A7BD', '#D9648A', '#A8234B'];
+// The empty shade has to be seen against the page, or the grid reads as floating squares.
+const SHADES = ['#F8E0E8', '#F2C4D3', '#E58BA9', '#C8375F', '#8E1E43'];
 
 function addDays(dateStr, days) {
   const d = new Date(`${dateStr}T00:00:00Z`);
@@ -17,10 +18,12 @@ export default function Heatmap({ data = {}, today, weeks = 26 }) {
   const weekday = new Date(`${today}T00:00:00Z`).getUTCDay();
   const start = addDays(today, -(weeks - 1) * 7 - weekday);
   const cells = [];
+  let activeDays = 0;
   for (let i = 0; i < weeks * 7; i++) {
     const date = addDays(start, i);
     const future = date > today;
     const day = data[date];
+    if (day && !future) activeDays++;
     cells.push(
       <span
         key={date}
@@ -29,5 +32,6 @@ export default function Heatmap({ data = {}, today, weeks = 26 }) {
       />
     );
   }
-  return <div className="heatmap" role="img" aria-label="Reading activity over the last months">{cells}</div>;
+  const summary = `Reading activity over the last ${weeks} weeks: ${activeDays} ${activeDays === 1 ? 'day' : 'days'} with reading.`;
+  return <div className="heatmap" role="img" aria-label={summary}>{cells}</div>;
 }

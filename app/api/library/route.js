@@ -1,57 +1,38 @@
 import { getAuthenticatedClients, ensureUser, handleApiError } from '@/lib/auth';
-import {
-  recomputeGenreConnections,
-  recomputeTagConnections,
-  safeRecompute,
-} from '@/lib/constellation';
 import { ApiError, readJson } from '@/lib/http';
+import { loadLibrary, parseLibraryParams, tidyRows } from '@/lib/library-query';
 import {
   optionalDate,
   optionalNumber,
-  optionalInt,
   optionalRating,
   requireStatus,
   requireUuid,
   resolveToday,
 } from '@/lib/validate';
 
+/** The most books one bulk change may touch. */
+const BULK_MAX = 100;
+
 /**
- * GET /api/library?status=<status>&limit=<n>&offset=<n>
+ * GET /api/library?status=&shelf=&q=&sort=&book_id=&limit=&offset=&counts=1
  *
- * The user's books, optionally filtered by status, joined with book_cache.
+ * The user's books, each with its book attached (a lean set of columns, fetched
+ * in the same query). `q` is words that must each be in the title or the author,
+ * `shelf` a shelf's id, `sort` one of recent (the default), added, finished,
+ * rating, title, author, pages. Pages are `limit` books from `offset`.
+ *
+ * Returns { data, total, offset } (total is of everything that matches, not just
+ * this page) and, with `counts=1`, { counts } by status under the same shelf and words.
  */
 export async function GET(request) {
   try {
-    const { userId, supabase, serviceClient } = await getAuthenticatedClients();
+    const { userId, supabase } = await getAuthenticatedClients();
     const { searchParams } = new URL(request.url);
-    const status = searchParams.get('status');
-    const limit = optionalInt(searchParams.get('limit') ?? 200, 'limit', { min: 1, max: 500 });
-    const offset = optionalInt(searchParams.get('offset') ?? 0, 'offset', { min: 0 });
+    const params = parseLibraryParams(searchParams);
 
-    let query = supabase
-      .from('user_books')
-      .select('*')
-      .eq('user_id', userId)
-      .order('updated_at', { ascending: false })
-      .range(offset, offset + limit - 1);
+    const { list, counts } = await loadLibrary(supabase, userId, params, searchParams.get('counts') === '1');
 
-    if (status) query = query.eq('status', requireStatus(status));
-
-    const { data: userBooks, error } = await query;
-    if (error) throw error;
-
-    if (!userBooks || userBooks.length === 0) return Response.json({ data: [] });
-
-    const { data: books, error: booksError } = await serviceClient
-      .from('book_cache')
-      .select('*')
-      .in('id', userBooks.map((ub) => ub.book_id));
-    if (booksError) throw booksError;
-
-    const bookMap = new Map((books || []).map((b) => [b.id, b]));
-    return Response.json({
-      data: userBooks.map((ub) => ({ ...ub, book: bookMap.get(ub.book_id) || null })),
-    });
+    return Response.json({ data: tidyRows(list.data), total: list.count ?? 0, offset: params.offset, ...(counts ? { counts } : {}) });
   } catch (error) {
     return handleApiError(error);
   }
@@ -96,8 +77,6 @@ export async function POST(request) {
       .single();
     if (error) throw error;
 
-    await safeRecompute('library add', () => recomputeGenreConnections(userId, supabase, serviceClient));
-
     return Response.json({ data }, { status: 201 });
   } catch (error) {
     return handleApiError(error);
@@ -105,15 +84,45 @@ export async function POST(request) {
 }
 
 /**
+ * Move several books to one status at once: the books whose ids are given,
+ * and only the reader's own. A book that gets started or finished this way gets
+ * today's date unless it already has one.
+ */
+async function changeStatusOfMany(supabase, userId, body) {
+  if (!Array.isArray(body.ids) || body.ids.length === 0) throw new ApiError(400, 'ids must be a list of books');
+  if (body.ids.length > BULK_MAX) throw new ApiError(400, `At most ${BULK_MAX} books can be changed at once`);
+  const ids = [...new Set(body.ids.map((id) => requireUuid(id, 'ids')))];
+  const status = requireStatus(body.status);
+  const today = resolveToday(body.today);
+
+  const { data, error } = await supabase
+    .from('user_books')
+    .update({ status })
+    .in('id', ids)
+    .eq('user_id', userId)
+    .select('id, status');
+  if (error) throw error;
+
+  const datedField = status === 'read' ? 'finished_at' : status === 'reading' ? 'started_at' : null;
+  if (datedField) {
+    const { error: datesError } = await supabase.from('user_books').update({ [datedField]: today }).in('id', ids).eq('user_id', userId).is(datedField, null);
+    if (datesError) throw datesError;
+  }
+  return Response.json({ data: data || [], updated: (data || []).length });
+}
+
+/**
  * PATCH /api/library
  *
  * Update a book in the library.
  * Body: { id, status?, progress?, rating?, started_at?, finished_at?, today? }
+ * or, to move many books to one status: { ids: [...], status, today? } (up to 100).
  */
 export async function PATCH(request) {
   try {
     const { userId, supabase } = await getAuthenticatedClients();
     const body = await readJson(request);
+    if (body.ids !== undefined) return await changeStatusOfMany(supabase, userId, body);
 
     const id = requireUuid(body.id, 'id');
     const today = resolveToday(body.today);
@@ -158,7 +167,7 @@ export async function PATCH(request) {
  */
 export async function DELETE(request) {
   try {
-    const { userId, supabase, serviceClient } = await getAuthenticatedClients();
+    const { userId, supabase } = await getAuthenticatedClients();
     const body = await readJson(request);
     const id = requireUuid(body.id, 'id');
 
@@ -178,11 +187,6 @@ export async function DELETE(request) {
       .eq('user_id', userId)
       .or(`from_book_id.eq.${removed.book_id},to_book_id.eq.${removed.book_id}`);
     if (connError) console.error('Failed to clean up connections:', connError);
-
-    await safeRecompute('library remove', async () => {
-      await recomputeTagConnections(userId, supabase);
-      await recomputeGenreConnections(userId, supabase, serviceClient);
-    });
 
     return Response.json({ success: true });
   } catch (error) {

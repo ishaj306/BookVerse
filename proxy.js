@@ -1,8 +1,7 @@
 import { clerkMiddleware, createRouteMatcher } from '@clerk/nextjs/server';
 
-// Public routes that don't require authentication
+// Routes inside the matcher below that still don't need a signed-in user.
 const isPublicRoute = createRouteMatcher([
-  '/',              // Landing page
   '/sign-in(.*)',   // Sign in
   '/sign-up(.*)',   // Sign up
   '/api/health',    // Health check
@@ -24,8 +23,12 @@ export default clerkMiddleware(async (auth, request) => {
 
 export const config = {
   matcher: [
-    // Skip Next.js internals and all static files
-    '/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)',
+    // Run Clerk on everything except the public, static pages. Those never see the
+    // proxy at all, so they are served straight from the CDN: the landing page
+    // (the `.+` below needs at least one character after "/"), the privacy page,
+    // Next internals, the generated metadata files (robots, sitemap, manifest, the
+    // share image, the icons) and any file with a static extension.
+    '/((?!_next|privacy/?$|robots\\.txt$|sitemap\\.xml$|manifest\\.webmanifest$|opengraph-image|twitter-image|apple-icon|pwa-icon|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest|txt|xml)).+)',
     // Always run for API routes
     '/(api|trpc)(.*)',
   ],

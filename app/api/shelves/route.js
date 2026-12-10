@@ -11,7 +11,9 @@ function requireName(value) {
 /**
  * GET /api/shelves
  *
- * All custom shelves for the user, each with a book count.
+ * All custom shelves for the user, each with its `book_ids` and a book count.
+ * The ids let the library filter by shelf, and a book's page show which shelves
+ * it is on, without a request per shelf.
  */
 export async function GET() {
   try {
@@ -26,6 +28,7 @@ export async function GET() {
 
     const shelves = (data || []).map(({ shelf_books, ...shelf }) => ({
       ...shelf,
+      book_ids: (shelf_books || []).map((sb) => sb.book_id),
       book_count: shelf_books?.length || 0,
     }));
 

@@ -5,7 +5,9 @@ import { useState } from 'react';
 import Heatmap from '@/components/Heatmap';
 import PageHead from '@/components/PageHead';
 import Reveal from '@/components/Reveal';
-import { ErrorNote, Loading } from '@/components/States';
+import { InsightsSkeleton } from '@/components/Skeletons';
+import TagLink from '@/components/TagLink';
+import { ErrorNote, Failed } from '@/components/States';
 import { PearlRating } from '@/components/ornaments';
 import { localToday, titleCase, useApi } from '@/lib/client-api';
 
@@ -32,9 +34,11 @@ export default function Insights() {
         <button type="button" className="chip chip-small chip-outline" onClick={() => setYear(year - 1)} aria-label="Previous year">‹ {year - 1}</button>
         <button type="button" className="chip chip-small chip-outline" disabled={year >= thisYear} onClick={() => setYear(year + 1)} aria-label="Next year">{year + 1} ›</button>
       </PageHead>
-      <ErrorNote message={analytics.error || insights.error} />
+      <ErrorNote message={(a && analytics.error) || insights.error} />
 
-      {analytics.loading || !a ? <Loading /> : (
+      {!a ? (
+        analytics.error ? <Failed title="Your reading stats did not load" message={analytics.error} onRetry={analytics.reload} /> : <InsightsSkeleton />
+      ) : (
         <>
           <Reveal className="stats-row">
             <div className="stat-cell"><span className="eyebrow">Books read</span><span className="stat">{a.booksReadCount}</span></div>
@@ -53,11 +57,12 @@ export default function Insights() {
                 <h2 className="h-sec">Books per month</h2>
                 <span className="muted" style={{ fontSize: 13 }}>{a.totalMinutes ? `${Math.round(a.totalMinutes / 60)} hours read` : ''}</span>
               </div>
-              <div className="bars" role="img" aria-label="Books finished each month">
+              <div className="bars" role="img" aria-label={`Books finished each month: ${months.map((m) => `${MONTHS[m.month - 1]} ${m.booksRead}`).join(', ')}`}>
                 {months.map((m) => (
                   <div key={m.month} className="bar">
                     <span className="num" style={{ fontSize: 12, fontWeight: 700, color: 'var(--rose-deep)' }}>{m.booksRead}</span>
-                    <i style={{ height: 22 + (m.booksRead / maxBooks) * 170 }} />
+                    {/* An empty month is a thin line, not a short bar that reads as "one book". */}
+                    <i className={m.booksRead ? undefined : 'bar-zero'} style={m.booksRead ? { height: 22 + (m.booksRead / maxBooks) * 170 } : undefined} />
                   </div>
                 ))}
               </div>
@@ -102,7 +107,7 @@ export default function Insights() {
                   <article key={p.period} className="phase">
                     <span className="eyebrow">{p.period.replace('-', ' ')}</span>
                     <span className="muted" style={{ fontSize: 13 }}>{p.books} {p.books === 1 ? 'book' : 'books'}</span>
-                    <div className="row wrap" style={{ gap: 6 }}>{p.topTags.length ? p.topTags.map((t) => <span key={t.tag} className="tag">{t.tag}</span>) : <span className="muted" style={{ fontSize: 13 }}>No tags</span>}</div>
+                    <div className="row wrap" style={{ gap: 6 }}>{p.topTags.length ? p.topTags.map((t) => <TagLink key={t.tag} tag={t.tag} />) : <span className="muted" style={{ fontSize: 13 }}>No tags</span>}</div>
                   </article>
                 ))}
               </div>

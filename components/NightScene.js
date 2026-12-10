@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { BowDefs, BowPaths } from './ornaments';
+import { BowPaths } from './ornaments';
 
 /**
  * The BookVerse world: a pink moon over a house where a girl reads by a lit
@@ -150,9 +150,9 @@ export default function NightScene({ stars = [], edges = [], hrefFor, mode = 'fu
   return (
     <div ref={root} className={`scene ${lamp ? '' : 'lamp-off'}`}>
       <div className="scene-spot" aria-hidden="true" />
-      <svg viewBox={`${view.x} ${view.y} ${view.w} ${view.h}`} preserveAspectRatio="xMidYMax slice" role="img" aria-label={label}>
+      {/* role="group", not "img": the lamp and the book stars inside are controls, and an img hides its children. */}
+      <svg viewBox={`${view.x} ${view.y} ${view.w} ${view.h}`} preserveAspectRatio="xMidYMax slice" role="group" aria-label={label}>
         <defs>
-          <BowDefs />
           <radialGradient id="moon-fill" cx="38%" cy="34%" r="75%">
             <stop offset="0" stopColor="#FFF1F5" /><stop offset=".45" stopColor="#F9B5CB" /><stop offset="1" stopColor="#E0709A" />
           </radialGradient>
@@ -213,8 +213,9 @@ export default function NightScene({ stars = [], edges = [], hrefFor, mode = 'fu
             );
           })}
           {placed.map((s, i) => (
-            <g key={s.id} className={`bstar ${hrefFor ? 'bstar-link' : ''}`} tabIndex={hrefFor ? 0 : -1} role={hrefFor ? 'link' : undefined}
-              aria-label={s.title} onClick={() => go(s)} onKeyDown={(e) => e.key === 'Enter' && go(s)}
+            // Stars are links only when they lead somewhere. Otherwise they are scenery: no name, no tab stop.
+            <g key={s.id} className={`bstar ${hrefFor ? 'bstar-link' : ''}`} tabIndex={hrefFor ? 0 : undefined} role={hrefFor ? 'link' : undefined}
+              aria-label={hrefFor ? s.title : undefined} aria-hidden={hrefFor ? undefined : true} onClick={() => go(s)} onKeyDown={(e) => e.key === 'Enter' && go(s)}
               onPointerEnter={() => setHover(s.id)} onPointerLeave={() => setHover(null)} onFocus={() => setHover(s.id)} onBlur={() => setHover(null)}
               style={{ animationDelay: `${0.2 + i * 0.1}s` }}>
               <circle cx={s.x} cy={s.y} r={s.r * 3.2} fill="#F7A8C0" opacity={hover === s.id ? 0.4 : 0.16} className="halo" />

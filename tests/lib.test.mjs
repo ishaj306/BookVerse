@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeStreak, dayNumber, monthOf, quarterOf } from '../lib/dates.js';
 import { parseCsv } from '../lib/csv.js';
-import { cleanDate, cleanIsbn, mapGoodreadsRow } from '../lib/goodreads.js';
+import { cleanDate, cleanIsbn, cleanReview, cleanShelves, mapGoodreadsRow } from '../lib/goodreads.js';
 import { normalizeGenres } from '../lib/genres.js';
 import { normalizeDate, normalizeVolume } from '../lib/google-books.js';
 import { normalizeTags, optionalRating, isDateString, resolveToday } from '../lib/validate.js';
@@ -56,6 +56,9 @@ test('goodreads rows map to statuses, ratings, dates and isbns', () => {
     pages: 393,
     finishedAt: '2023-05-14',
     startedAt: null,
+    shelves: [],
+    review: null,
+    dateAdded: null,
   });
 
   const want = mapGoodreadsRow({ Title: 'Rebecca', 'Exclusive Shelf': 'to-read', 'My Rating': '0' });
@@ -93,4 +96,39 @@ test('validation helpers', () => {
   assert.equal(isDateString('2026-02-30'), false);
   assert.equal(isDateString('2026-02-28'), true);
   assert.equal(resolveToday('2020-01-01').length, 10);
+});
+
+test('goodreads custom shelves become tags, and its own three shelves do not', () => {
+  assert.deepEqual(cleanShelves('dark-academia, favorites, to-read, Read'), ['dark academia', 'favorites']);
+  assert.deepEqual(cleanShelves('  , ,fantasy,fantasy , FANTASY'), ['fantasy'], 'blanks and repeats are dropped');
+  assert.deepEqual(cleanShelves(''), []);
+  assert.equal(cleanShelves(Array.from({ length: 30 }, (_, i) => 'shelf' + i).join(',')).length, 12, 'capped');
+});
+
+test('a goodreads review is turned from html into plain text', () => {
+  assert.equal(cleanReview('Loved it.<br/><br/>The ending &amp; the &quot;house&quot;.'), 'Loved it.\n\nThe ending & the "house".');
+  assert.equal(cleanReview('<p>One</p><p>Two</p>'), 'One\n\nTwo');
+  assert.equal(cleanReview('   '), null);
+  assert.equal(cleanReview(undefined), null);
+  assert.equal(cleanReview('x'.repeat(20000)).length, 10000);
+});
+
+test('a full goodreads row keeps shelves, the review and when it was added', () => {
+  const item = mapGoodreadsRow({
+    Title: 'Rebecca', Author: 'Daphne du Maurier', 'Exclusive Shelf': 'read', 'My Rating': '5',
+    'Date Read': '2024/10/05', 'Date Added': '2024/09/01', Bookshelves: 'gothic, favorites, read',
+    'My Review': 'Manderley.<br/>Always Manderley.',
+  });
+  assert.deepEqual(item.shelves, ['gothic', 'favorites']);
+  assert.equal(item.review, 'Manderley.\nAlways Manderley.');
+  assert.equal(item.dateAdded, '2024-09-01');
+  assert.equal(item.finishedAt, '2024-10-05');
+});
+
+test('search words are made safe for the filter syntax, and a stray space before a # no longer keeps it', async () => {
+  const { likeTerm, normalizeTag } = await import('../lib/validate.js');
+  assert.equal(likeTerm('50% of "it", (really)_'), '50 of it really');
+  assert.equal(likeTerm('  Manderley   house '), 'Manderley house');
+  assert.equal(normalizeTag('  #Gothic  '), 'gothic');
+  assert.equal(normalizeTag('# dark academia'), 'dark academia');
 });

@@ -1,7 +1,7 @@
 import { SignUp } from '@clerk/nextjs';
 import AuthShell from '@/components/AuthShell';
 
-export const metadata = { title: 'Begin your manuscript — BookVerse' };
+export const metadata = { title: 'Begin your manuscript' };
 
 export default function SignUpPage() {
   return (

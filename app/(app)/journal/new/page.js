@@ -1,64 +1,71 @@
 'use client';
 
 import Link from 'next/link';
-import { Suspense, useMemo, useState } from 'react';
+import { Suspense, useEffect, useMemo, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
+import BookPicker from '@/components/BookPicker';
 import Cover from '@/components/Cover';
-import { Empty, ErrorNote, Loading } from '@/components/States';
+import { ComposerSkeleton } from '@/components/Skeletons';
+import { Empty, ErrorNote, Failed } from '@/components/States';
+import TagEditor from '@/components/TagEditor';
+import ThreadsHint from '@/components/ThreadsHint';
 import { Bow } from '@/components/ornaments';
-import { api, useApi } from '@/lib/client-api';
+import { api, invalidate, useApi } from '@/lib/client-api';
+import { clearDraft, readDraft, writeDraft } from '@/lib/drafts';
 
 function Composer() {
   const router = useRouter();
   const params = useSearchParams();
-  const library = useApi('/api/library');
-  const tagList = useApi('/api/tags');
-  const graph = useApi('/api/constellation');
+  const library = useApi('/api/library?limit=500');
+  const known = useApi('/api/tags');
 
-  const [bookId, setBookId] = useState(params.get('book') || '');
-  const [content, setContent] = useState('');
-  const [quote, setQuote] = useState('');
-  const [page, setPage] = useState('');
-  const [tags, setTags] = useState([]);
-  const [tagText, setTagText] = useState('');
-  const [linkId, setLinkId] = useState('');
+  const first = params.get('book') || '';
+  const [bookId, setBookId] = useState(first);
+  // A draft for the first book is picked up where the reader left off.
+  const [draft] = useState(() => (typeof window === 'undefined' ? null : readDraft(first)));
+  const [content, setContent] = useState(draft?.content || '');
+  const [quote, setQuote] = useState(draft?.quote || '');
+  const [page, setPage] = useState(draft?.page || '');
+  const [tags, setTags] = useState(draft?.tags || []);
+  const [linkId, setLinkId] = useState(draft?.linkId || '');
+  const [kept, setKept] = useState(Boolean(draft));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
 
   const entries = library.data?.data || [];
-  const selected = entries.find((ub) => ub.book_id === bookId)?.book;
-  const suggestions = (tagList.data?.data || [])
-    .map((t) => t.tag)
-    .filter((t) => !tags.includes(t) && t.startsWith(tagText.trim().toLowerCase()))
-    .slice(0, 8);
+  const loaded = entries.map((ub) => ub.book).filter(Boolean);
+  // A library of more books than the page holds: the rest are found on the server as the reader types.
+  const big = (library.data?.total ?? 0) > entries.length;
+  const [remembered, setRemembered] = useState([]);
+  const remember = (book) => book?.id && setRemembered((list) => (list.some((b) => b.id === book.id) ? list : [...list, book]));
+  const missing = Boolean(bookId) && big && !loaded.some((b) => b.id === bookId) && !remembered.some((b) => b.id === bookId);
+  const fetched = useApi(missing ? `/api/library?book_id=${bookId}&limit=1` : null);
+  const books = [...loaded, ...remembered, ...(fetched.data?.data?.[0]?.book ? [fetched.data.data[0].book] : [])];
+  const selected = books.find((b) => b.id === bookId);
+  const search = useMemo(
+    () => (big ? (text) => api(`/api/library?q=${encodeURIComponent(text)}&sort=title&limit=8`).then((result) => result.data.map((ub) => ub.book).filter(Boolean)) : undefined),
+    [big]
+  );
 
-  // Which other books would these tags join up with? Worked out from what the
-  // constellation already knows, so you see the threads before you make them.
-  const typed = tagText.trim().toLowerCase().replace(/^#/, '');
-  const current = useMemo(() => new Set(typed ? [...tags, typed] : tags), [tags, typed]);
-  const matches = useMemo(() => {
-    if (!current.size) return [];
-    return (graph.data?.nodes || [])
-      .filter((n) => n.id !== bookId)
-      .map((n) => ({ title: n.title, shared: n.tags.filter((t) => current.has(t)) }))
-      .filter((m) => m.shared.length)
-      .sort((a, b) => b.shared.length - a.shared.length)
-      .slice(0, 5);
-  }, [graph.data, current, bookId]);
+  // Keep what is being written, a moment after the last keystroke.
+  useEffect(() => {
+    const timer = setTimeout(() => setKept(writeDraft(bookId, { content, quote, page, tags, linkId })), 600);
+    return () => clearTimeout(timer);
+  }, [bookId, content, quote, page, tags, linkId]);
 
-  function addTag(raw) {
-    const tag = raw.trim().toLowerCase().replace(/^#/, '');
-    if (tag && !tags.includes(tag) && tags.length < 20) setTags([...tags, tag]);
-    setTagText('');
+  function pickBook(id, book) {
+    remember(book);
+    setBookId(id);
+    const saved = readDraft(id);
+    setContent(saved?.content || '');
+    setQuote(saved?.quote || '');
+    setPage(saved?.page || '');
+    setTags(saved?.tags || []);
+    setLinkId(saved?.linkId === id ? '' : saved?.linkId || '');
   }
 
-  function onTagKey(event) {
-    if (event.key === 'Enter' || event.key === ',') {
-      event.preventDefault();
-      addTag(tagText);
-    } else if (event.key === 'Backspace' && !tagText && tags.length) {
-      setTags(tags.slice(0, -1));
-    }
+  function addTag(tag) {
+    setTags((list) => (list.includes(tag) || list.length >= 20 ? list : [...list, tag]));
   }
 
   function grow(event) {
@@ -68,7 +75,7 @@ function Composer() {
   }
 
   async function save(event) {
-    event.preventDefault();
+    event?.preventDefault();
     setError(null);
     if (!bookId) return setError('Choose a book first.');
     if (!content.trim() && !quote.trim()) return setError('Write a thought or a quote.');
@@ -77,17 +84,13 @@ function Composer() {
     try {
       await api('/api/journal', {
         method: 'POST',
-        body: {
-          book_id: bookId,
-          content,
-          quote,
-          page_number: page ? parseInt(page, 10) : null,
-          tags: tagText.trim() ? [...tags, tagText] : tags,
-        },
+        body: { book_id: bookId, content, quote, page_number: page ? parseInt(page, 10) : null, tags },
       });
       if (linkId) {
         await api('/api/connections', { method: 'POST', body: { from_book_id: bookId, to_book_id: linkId } });
       }
+      clearDraft(bookId);
+      invalidate('/api/journal', '/api/home', '/api/folio/', '/api/constellation', '/api/tags', '/api/insights');
       router.push(`/book/${bookId}`);
     } catch (e) {
       setError(e.message);
@@ -95,14 +98,17 @@ function Composer() {
     }
   }
 
-  if (library.loading) return <div className="page"><Loading /></div>;
+  if (library.loading) return <ComposerSkeleton />;
+  if (library.error && !library.data) {
+    return <div className="page"><Failed title="Your library did not load" message={library.error} onRetry={library.reload} /></div>;
+  }
   if (entries.length === 0) {
     return <div className="page"><Empty title="Shelve a book first" text="Inscriptions belong to books in your library." href="/discover" action="Find a book" /></div>;
   }
 
   return (
     <div className="page page-narrow">
-      <form className="stack" style={{ gap: 32 }} onSubmit={save}>
+      <form className="stack" style={{ gap: 32 }} onSubmit={save} onKeyDown={(e) => (e.metaKey || e.ctrlKey) && e.key === 'Enter' && save(e)}>
         <header className="row" style={{ gap: 20, alignItems: 'flex-end' }}>
           {selected && <Cover book={selected} width={68} height={102} />}
           <div className="stack" style={{ gap: 8, flex: 1, minWidth: 0 }}>
@@ -113,14 +119,11 @@ function Composer() {
           <Bow width={72} sway />
         </header>
 
-        <ErrorNote message={error || library.error} />
+        <ErrorNote message={error} />
 
         <div className="field">
           <label htmlFor="book">Book</label>
-          <select id="book" className="input" value={bookId} onChange={(e) => setBookId(e.target.value)}>
-            <option value="">Choose a book…</option>
-            {entries.map((ub) => <option key={ub.book_id} value={ub.book_id}>{ub.book?.title}</option>)}
-          </select>
+          <BookPicker id="book" books={books} value={bookId} onChange={pickBook} onSearch={search} placeholder="Search your library" />
         </div>
 
         <div className="field">
@@ -134,38 +137,26 @@ function Composer() {
         </div>
 
         <div className="field">
-          <label htmlFor="tag">Tags</label>
-          <div className="tag-input">
-            {tags.map((t) => (
-              <button key={t} type="button" className="tag" onClick={() => setTags(tags.filter((x) => x !== t))} aria-label={`Remove tag ${t}`}>{t} ×</button>
-            ))}
-            <input id="tag" placeholder="Add a tag, press Enter" value={tagText} onChange={(e) => setTagText(e.target.value)} onKeyDown={onTagKey} maxLength={40} />
-          </div>
-          {suggestions.length > 0 && (
-            <div className="pillrow">
-              <span className="muted" style={{ fontSize: 13 }}>From your past tags</span>
-              {suggestions.map((t) => <button key={t} type="button" className="chip chip-small chip-outline" onClick={() => addTag(t)}>{t}</button>)}
-            </div>
-          )}
-          <p className="threads-hint" aria-live="polite">
-            {matches.length > 0 ? (
-              <>These tags will join <strong>{selected?.title || 'this book'}</strong> to {matches.map((m, i) => (
-                <span key={m.title}>{i > 0 ? ', ' : ''}<em>{m.title}</em> ({m.shared.join(', ')})</span>
-              ))}.</>
-            ) : current.size > 0 ? 'No other book shares these tags yet. This one would be a new star on its own.' : 'Tags are the threads between your books.'}
-          </p>
+          <label htmlFor="tags-box">Tags</label>
+          <TagEditor
+            id="tags-box"
+            tags={tags.map((tag) => ({ tag, source: 'book' }))}
+            suggestions={known.data?.data || []}
+            onAdd={addTag}
+            onRemove={(tag) => setTags((list) => list.filter((t) => t !== tag))}
+            label="Add a tag"
+          />
+          <ThreadsHint tags={tags} bookId={bookId || undefined} title={selected?.title} />
         </div>
 
         <div className="field">
           <label htmlFor="link">This reminded me of</label>
-          <select id="link" className="input" value={linkId} onChange={(e) => setLinkId(e.target.value)}>
-            <option value="">No link</option>
-            {entries.filter((ub) => ub.book_id !== bookId).map((ub) => <option key={ub.book_id} value={ub.book_id}>{ub.book?.title}</option>)}
-          </select>
+          <BookPicker id="link" books={books.filter((b) => b.id !== bookId)} value={linkId} onChange={(id, book) => { remember(book); setLinkId(id); }} onSearch={search} placeholder="Search your library" noneLabel="No link" />
           <p className="muted" style={{ fontSize: 13 }}>Draw your own ribbon between two books. It shows as a bright, solid thread in your constellation.</p>
         </div>
 
         <div className="row wrap" style={{ justifyContent: 'flex-end' }}>
+          {kept && <span className="muted" style={{ fontSize: 13, marginRight: 'auto' }} role="status">Draft kept on this device</span>}
           <Link className="btn btn-ghost" href={bookId ? `/book/${bookId}` : '/library'}>Cancel</Link>
           <button className="btn btn-primary" type="submit" disabled={saving} style={{ padding: '0 44px' }}>{saving ? 'Inscribing…' : 'Inscribe'}</button>
         </div>
@@ -176,7 +167,7 @@ function Composer() {
 
 export default function ComposerPage() {
   return (
-    <Suspense fallback={<div className="page"><Loading /></div>}>
+    <Suspense fallback={<ComposerSkeleton />}>
       <Composer />
     </Suspense>
   );

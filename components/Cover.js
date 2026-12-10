@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import { coverImage } from '@/lib/covers';
 
 // Dusty roses, burgundy, plum, peach and sand: enough depth to read against blush paper.
 const PALETTE = [
@@ -49,9 +50,10 @@ const tiltHandlers = {
 /**
  * A book cover. Uses the real cover image when there is one, otherwise a
  * painted cover in the palette, picked from the title so it stays stable.
- * `interactive` makes it tilt toward the pointer.
+ * `interactive` makes it tilt toward the pointer. `priority` is for covers in
+ * the first screenful: they load straight away instead of lazily.
  */
-export default function Cover({ book, width = 100, height, fill = false, showAuthor = true, interactive = false, style }) {
+export default function Cover({ book, width = 100, height, fill = false, showAuthor = true, interactive = false, priority = false, style }) {
   const [failed, setFailed] = useState(false);
   const title = book?.title || 'Untitled';
   const [bg, fg] = PALETTE[hash(title) % PALETTE.length];
@@ -63,11 +65,21 @@ export default function Cover({ book, width = 100, height, fill = false, showAut
   const cls = interactive ? 'tilt' : '';
   const handlers = interactive ? tiltHandlers : {};
 
-  if (book?.cover_url && !failed) {
+  const image = !failed && book?.cover_url ? coverImage(book.cover_url, fill ? undefined : width) : null;
+  if (image) {
     return (
       <div className={`cover cover-img ${cls}`} style={box} {...handlers}>
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={book.cover_url} alt={`Cover of ${title}`} loading="lazy" onError={() => setFailed(true)} />
+        <img
+          src={image.src}
+          srcSet={image.srcSet}
+          sizes={image.sizes}
+          alt={`Cover of ${title}`}
+          loading={priority ? 'eager' : 'lazy'}
+          fetchPriority={priority ? 'high' : undefined}
+          decoding="async"
+          onError={() => setFailed(true)}
+        />
       </div>
     );
   }

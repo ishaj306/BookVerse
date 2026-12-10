@@ -1,7 +1,7 @@
 import { getAuthenticatedClients, ensureUser, handleApiError } from '@/lib/auth';
-import { recomputeTagConnections, safeRecompute } from '@/lib/constellation';
 import { ApiError, readJson } from '@/lib/http';
 import {
+  likeTerm,
   normalizeTag,
   normalizeTags,
   optionalInt,
@@ -13,9 +13,11 @@ const MAX_CONTENT = 10000;
 const MAX_QUOTE = 2000;
 
 /**
- * GET /api/journal?book_id=<id>&tag=<tag>&limit=<n>&offset=<n>
+ * GET /api/journal?book_id=&tag=&q=&limit=&offset=
  *
- * Get the user's journal entries (inscriptions), newest first.
+ * The user's inscriptions, newest first, each with its book (title, author,
+ * cover) attached. `q` finds a word or part of a word in what was written or
+ * the quote. Returns { data, total }.
  */
 export async function GET(request) {
   try {
@@ -23,23 +25,26 @@ export async function GET(request) {
     const { searchParams } = new URL(request.url);
     const bookId = searchParams.get('book_id');
     const tag = searchParams.get('tag');
+    const term = likeTerm((searchParams.get('q') || '').slice(0, 100));
     const limit = optionalInt(searchParams.get('limit') ?? 100, 'limit', { min: 1, max: 500 });
     const offset = optionalInt(searchParams.get('offset') ?? 0, 'offset', { min: 0 });
 
     let query = supabase
       .from('journal_entries')
-      .select('*')
+      .select('*, book:book_cache(id, title, author, cover_url)', { count: 'exact' })
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
       .range(offset, offset + limit - 1);
 
     if (bookId) query = query.eq('book_id', requireUuid(bookId, 'book_id'));
     if (tag) query = query.contains('tags', [normalizeTag(tag)]);
+    if (term.length >= 2) query = query.or(`content.ilike.%${term}%,quote.ilike.%${term}%`);
 
-    const { data, error } = await query;
+    const { data, error, count } = await query;
     if (error) throw error;
 
-    return Response.json({ data: data || [] });
+    return Response.json({ data: data || [], total: count ?? 0 });
   } catch (error) {
     return handleApiError(error);
   }
@@ -84,10 +89,6 @@ export async function POST(request) {
       .single();
     if (error) throw error;
 
-    if (tags.length > 0) {
-      await safeRecompute('journal create', () => recomputeTagConnections(userId, supabase));
-    }
-
     return Response.json({ data }, { status: 201 });
   } catch (error) {
     return handleApiError(error);
@@ -128,10 +129,6 @@ export async function PATCH(request) {
       .single();
     if (error) throw error;
 
-    if (updates.tags !== undefined) {
-      await safeRecompute('journal update', () => recomputeTagConnections(userId, supabase));
-    }
-
     return Response.json({ data });
   } catch (error) {
     return handleApiError(error);
@@ -156,8 +153,6 @@ export async function DELETE(request) {
       .eq('id', id)
       .eq('user_id', userId);
     if (error) throw error;
-
-    await safeRecompute('journal delete', () => recomputeTagConnections(userId, supabase));
 
     return Response.json({ success: true });
   } catch (error) {

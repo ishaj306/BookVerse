@@ -1,11 +1,15 @@
 import { getAuthenticatedClients, handleApiError } from '@/lib/auth';
+import { fetchBookTags } from '@/lib/book-tags';
+import { fetchAll } from '@/lib/db';
+import { countTags, tagsByBook } from '@/lib/tags';
 import { normalizeTag } from '@/lib/validate';
 
 /**
  * GET /api/tags?q=<prefix>
  *
- * The user's tags with usage counts, most used first. `q` filters by prefix
- * for autocomplete in the composer.
+ * The reader's tags with how many books carry each, most used first: the quick
+ * tags on books together with the tags on inscriptions. `q` filters by prefix
+ * for autocomplete.
  */
 export async function GET(request) {
   try {
@@ -13,25 +17,12 @@ export async function GET(request) {
     const { searchParams } = new URL(request.url);
     const prefix = normalizeTag(searchParams.get('q') || '');
 
-    const { data, error } = await supabase
-      .from('journal_entries')
-      .select('tags')
-      .eq('user_id', userId);
-    if (error) throw error;
+    const [quick, journal] = await Promise.all([
+      fetchBookTags(supabase, userId),
+      fetchAll(() => supabase.from('journal_entries').select('book_id, tags').eq('user_id', userId).order('id')),
+    ]);
 
-    const counts = new Map();
-    for (const entry of data || []) {
-      for (const raw of entry.tags || []) {
-        const tag = normalizeTag(raw);
-        if (tag && tag.startsWith(prefix)) counts.set(tag, (counts.get(tag) || 0) + 1);
-      }
-    }
-
-    const tags = [...counts]
-      .map(([tag, count]) => ({ tag, count }))
-      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
-
-    return Response.json({ data: tags });
+    return Response.json({ data: countTags(tagsByBook(quick, journal), prefix) });
   } catch (error) {
     return handleApiError(error);
   }
